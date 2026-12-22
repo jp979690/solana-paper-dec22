@@ -1,109 +1,81 @@
 #!/usr/bin/env python3
-"""Solana 1H Bar Paper Sprint (Dec 22).
+"""Solana one-hour paper sprint bot, 22 Dec.
 
-Ride calm strength, leave fast. A symbol qualifies when its
-8-hour gain and its 24-hour gain both point up and no single
-bar jumped like a thin pool; qualifiers rank by gain per unit
-of hourly wobble, at most 4 names in equal weight, reviewed
-every 4 bars, and any position at 0.96 of cost is cut at once.
-Sells go out on the review bar and buys wait for the next one,
-because sale proceeds cannot fund a same-bar purchase. Paper
-money only; every order is decided from bars already seen.
-hello, batch, orders, bar: the protocol words this bot speaks.
+hello, batch, orders, bar. Quick momentum over a day, four
+names at most, tight stop, buys only after sells settle.
 """
 import os
 import statistics
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "vendor"))
+sys.path.insert(0, os.path.join(os.path.dirname(
+    os.path.abspath(__file__)), "vendor"))
 import makefun_bars  # noqa: E402
 
-# Second pass: the jump gate stays wide for a sprint window;
-# thin-pool spikes are filtered by wobble ranking instead.
-FAST = 8           # hours of momentum that must be positive
-SLOW = 24          # hours of trend that must agree
-REVIEW = 4         # bars between portfolio reviews
-MAX_NAMES = 4      # concentrated, still spread
-SLIP = 250         # basis points of slippage we will tolerate
-JUMP_LIMIT = 0.12  # one bar moving more than this smells thin
-MIN_GAIN = 0.004   # fast gain must clear this fraction
-STOP = 0.96        # cut a position at this fraction of cost
-
-closes_by_symbol = {}
-wanted = []
-owes_buys = False
+SPAN_SHORT, SPAN_LONG = 8, 24
+REVIEW_EVERY, NAME_LIMIT = 4, 4
+EXIT_AT, GAIN_MIN, JUMP_MAX = 0.96, 0.004, 0.12
+# Compact rewrite: sprint gates unchanged, code tightened.
+closes, chosen, deferred = {}, [], False
 
 
-def score_symbol(series):
-    """Gain per unit of wobble, or None when a gate fails."""
-    if len(series) <= SLOW:
+def value_of(prices):
+    if len(prices) <= SPAN_LONG:
         return None
-    fast_gain = series[-1] / series[-1 - FAST] - 1.0
-    slow_gain = series[-1] / series[-1 - SLOW] - 1.0
-    if fast_gain < MIN_GAIN or slow_gain <= 0:
+    sprint = prices[-1] / prices[-1 - SPAN_SHORT] - 1
+    drift = prices[-1] / prices[-1 - SPAN_LONG] - 1
+    if sprint < GAIN_MIN or drift <= 0:
         return None
-    tail = series[-FAST:]
-    returns = [b / a - 1.0 for a, b in zip(tail, tail[1:]) if a > 0]
-    if not returns or max(abs(r) for r in returns) > JUMP_LIMIT:
+    hops = [q / p - 1 for p, q in
+            zip(prices[-SPAN_SHORT:], prices[-SPAN_SHORT + 1:])]
+    if not hops or max(abs(h) for h in hops) > JUMP_MAX:
         return None
-    wobble = statistics.pstdev(returns) if len(returns) > 1 else 0.001
-    return (fast_gain + 0.25 * slow_gain) / max(wobble, 0.001)
+    noise = statistics.pstdev(hops) if len(hops) > 1 else 1e-3
+    return (sprint + drift / 4) / max(noise, 1e-3)
 
 
-def on_batch(state, batch):
-    """Orders decided on this bar: hello, batch, orders, bar."""
-    global wanted, owes_buys
+def act(state, batch):
+    global chosen, deferred
     for bar in batch.get("bars", []):
-        close = bar.get("c")
-        if close:
-            closes_by_symbol.setdefault(bar["symbol"], []).append(float(close))
+        if bar.get("c"):
+            closes.setdefault(bar["symbol"], []).append(
+                float(bar["c"]))
     if state.warming_up:
         return []
-    orders = []
-    stopped = set()
-    for symbol, holding in list(state.positions.items()):
-        price = state.close(symbol)
-        if price and holding.qty > 0:
-            value = state.value(symbol, holding.qty, price)
-            if value < STOP * holding.cost:
-                orders.append({"side": "sell", "symbol": symbol,
-                               "qty": holding.qty,
-                               "max_slippage_bps": SLIP})
-                stopped.add(symbol)
-    if owes_buys:
-        owes_buys = False
-        room = MAX_NAMES - len([s for s in state.positions
-                                if s not in stopped])
-        cash = state.cash
-        targets = [s for s in wanted
-                   if s not in state.positions and s not in stopped][:room]
-        if targets and cash > 0:
-            each = cash // (len(targets) + 1)
-            for symbol in targets:
-                amount = min(each, state.weight_room(symbol))
-                if amount >= 1_000_000:
-                    orders.append({"side": "buy", "symbol": symbol,
-                                   "notional_quote_units": amount,
-                                   "max_slippage_bps": SLIP})
-        return orders
-    if state.seq % REVIEW != 0:
-        return orders
-    scored = []
-    for symbol, series in closes_by_symbol.items():
-        score = score_symbol(series)
-        if score is not None:
-            scored.append((score, symbol))
-    scored.sort(reverse=True)
-    wanted = [symbol for _, symbol in scored[:MAX_NAMES]]
-    for symbol, holding in list(state.positions.items()):
-        if symbol not in wanted and symbol not in stopped:
-            orders.append({"side": "sell", "symbol": symbol,
-                           "qty": holding.qty,
-                           "max_slippage_bps": SLIP})
-    owes_buys = True
-    return orders
+    sent, exited = [], set()
+    for sym, lot in list(state.positions.items()):
+        last = state.close(sym)
+        if last and lot.qty > 0 and \
+                state.value(sym, lot.qty, last) < EXIT_AT * lot.cost:
+            sent.append({"side": "sell", "symbol": sym,
+                         "qty": lot.qty, "max_slippage_bps": 250})
+            exited.add(sym)
+    if deferred:
+        deferred = False
+        free = NAME_LIMIT - len([s for s in state.positions
+                                 if s not in exited])
+        queue = [s for s in chosen
+                 if s not in state.positions and s not in exited]
+        for sym in queue[:free]:
+            stake = min(state.cash // (len(queue[:free]) + 1),
+                        state.weight_room(sym))
+            if stake >= 1_000_000:
+                sent.append({"side": "buy", "symbol": sym,
+                             "notional_quote_units": stake,
+                             "max_slippage_bps": 250})
+        return sent
+    if state.seq % REVIEW_EVERY:
+        return sent
+    league = sorted(((value_of(v), k) for k, v in closes.items()
+                     if value_of(v) is not None), reverse=True)
+    chosen = [k for _, k in league[:NAME_LIMIT]]
+    for sym, lot in list(state.positions.items()):
+        if sym not in chosen and sym not in exited:
+            sent.append({"side": "sell", "symbol": sym,
+                         "qty": lot.qty, "max_slippage_bps": 250})
+    deferred = True
+    return sent
 
 
 if __name__ == "__main__":
-    makefun_bars.run(on_batch)
+    makefun_bars.run(act)
